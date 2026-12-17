@@ -19,3 +19,18 @@
 ```bash
 sudo apt update
 sudo apt install -y build-essential cmake qt6-base-dev libqt6sql6-sqlite
+```
+
+### Компиляция
+```bash
+cmake -B build
+cmake --build build -j
+./build/ShapeSceneLab
+```
+
+## Структура проекта
+- `main.cpp` — точка входа.
+- `MainWindow.h / .cpp` — главное окно, сцена, таблица и элементы управления.
+- `DatabaseManager.h / .cpp` — работа с SQLite, пересчёт связей и количества фигур.
+- `ShapeTypes.h` — описание типов фигур и структур данных.
+- `CMakeLists.txt` — конфигурация сборки.
