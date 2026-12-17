@@ -1,8 +1,10 @@
 #include "DatabaseManager.h"
 
+#include <QMap>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSqlRecord>
+#include <QStringList>
 #include <QVariant>
 #include <QtAlgorithms>
 
@@ -64,7 +66,7 @@ bool DatabaseManager::createTables(QString *errorOut) {
         "CREATE TABLE IF NOT EXISTS shapes ("
         "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "  shape_type TEXT NOT NULL,"
-        "  connected_ids TEXT NOT NULL DEFAULT '',"
+        "  connected_ids TEXT DEFAULT '',"
         "  type_count INTEGER NOT NULL DEFAULT 0,"
         "  pos_x REAL NOT NULL DEFAULT 0,"
         "  pos_y REAL NOT NULL DEFAULT 0,"
@@ -75,6 +77,10 @@ bool DatabaseManager::createTables(QString *errorOut) {
     );
     if (!q.exec(sqlShapes)) {
         if (errorOut) *errorOut = q.lastError().text();
+        return false;
+    }
+
+    if (!migrateConnectedIdsColumn(errorOut)) {
         return false;
     }
 
@@ -96,6 +102,91 @@ bool DatabaseManager::createTables(QString *errorOut) {
     return true;
 }
 
+bool DatabaseManager::migrateConnectedIdsColumn(QString *errorOut) {
+    QSqlQuery info(m_db);
+    if (!info.exec(QStringLiteral("PRAGMA table_info(shapes);"))) {
+        if (errorOut) *errorOut = info.lastError().text();
+        return false;
+    }
+
+    bool hasColumn = false;
+    bool isNotNull = false;
+    while (info.next()) {
+        if (info.value(1).toString() == QLatin1String("connected_ids")) {
+            hasColumn = true;
+            isNotNull = info.value(3).toInt() != 0;
+        }
+    }
+
+    if (!hasColumn) {
+        QSqlQuery alter(m_db);
+        if (!alter.exec(QStringLiteral("ALTER TABLE shapes ADD COLUMN connected_ids TEXT DEFAULT '';"))) {
+            if (errorOut) *errorOut = alter.lastError().text();
+            return false;
+        }
+        return true;
+    }
+
+    if (!isNotNull) {
+        return true;
+    }
+
+    QSqlQuery q(m_db);
+    q.exec(QStringLiteral("PRAGMA foreign_keys = OFF;"));
+
+    if (!m_db.transaction()) {
+        if (errorOut) *errorOut = m_db.lastError().text();
+        q.exec(QStringLiteral("PRAGMA foreign_keys = ON;"));
+        return false;
+    }
+
+    if (!q.exec(QStringLiteral(
+            "CREATE TABLE shapes_migrated ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  shape_type TEXT NOT NULL,"
+            "  connected_ids TEXT DEFAULT '',"
+            "  type_count INTEGER NOT NULL DEFAULT 0,"
+            "  pos_x REAL NOT NULL DEFAULT 0,"
+            "  pos_y REAL NOT NULL DEFAULT 0,"
+            "  width REAL NOT NULL DEFAULT 80,"
+            "  height REAL NOT NULL DEFAULT 60,"
+            "  sides INTEGER NOT NULL DEFAULT 5"
+            ");"))) {
+        m_db.rollback();
+        q.exec(QStringLiteral("PRAGMA foreign_keys = ON;"));
+        if (errorOut) *errorOut = q.lastError().text();
+        return false;
+    }
+
+    if (!q.exec(QStringLiteral(
+            "INSERT INTO shapes_migrated "
+            "(id, shape_type, connected_ids, type_count, pos_x, pos_y, width, height, sides) "
+            "SELECT id, shape_type, IFNULL(connected_ids, ''), type_count, pos_x, pos_y, width, height, sides "
+            "FROM shapes;"))) {
+        m_db.rollback();
+        q.exec(QStringLiteral("PRAGMA foreign_keys = ON;"));
+        if (errorOut) *errorOut = q.lastError().text();
+        return false;
+    }
+
+    if (!q.exec(QStringLiteral("DROP TABLE shapes;"))
+        || !q.exec(QStringLiteral("ALTER TABLE shapes_migrated RENAME TO shapes;"))) {
+        m_db.rollback();
+        q.exec(QStringLiteral("PRAGMA foreign_keys = ON;"));
+        if (errorOut) *errorOut = q.lastError().text();
+        return false;
+    }
+
+    if (!m_db.commit()) {
+        if (errorOut) *errorOut = m_db.lastError().text();
+        q.exec(QStringLiteral("PRAGMA foreign_keys = ON;"));
+        return false;
+    }
+
+    q.exec(QStringLiteral("PRAGMA foreign_keys = ON;"));
+    return true;
+}
+
 int DatabaseManager::addShape(ShapeKind kind,
                             const QPointF &pos,
                             double width,
@@ -109,8 +200,8 @@ int DatabaseManager::addShape(ShapeKind kind,
 
     QSqlQuery q(m_db);
     q.prepare(QStringLiteral(
-        "INSERT INTO shapes (shape_type, connected_ids, type_count, pos_x, pos_y, width, height, sides) "
-        "VALUES (:type, '', 1, :x, :y, :w, :h, :sides);"
+        "INSERT INTO shapes (shape_type, type_count, pos_x, pos_y, width, height, sides) "
+        "VALUES (:type, 1, :x, :y, :w, :h, :sides);"
     ));
     q.bindValue(QStringLiteral(":type"), ShapeData::kindToString(kind));
     q.bindValue(QStringLiteral(":x"), pos.x());
@@ -127,7 +218,8 @@ int DatabaseManager::addShape(ShapeKind kind,
 
     const int newId = q.lastInsertId().toInt();
 
-    if (!recalculateTypeCounts(errorOut) || !refreshConnectedIdsColumn(errorOut)) {
+    // Связи не меняются — не трогаем connected_ids (Qt биндит "" как NULL).
+    if (!recalculateTypeCounts(errorOut)) {
         m_db.rollback();
         return -1;
     }
@@ -252,6 +344,12 @@ bool DatabaseManager::deleteShape(int shapeId, QString *errorOut) {
 }
 
 bool DatabaseManager::recalculateTypeCounts(QString *errorOut) {
+    QSqlQuery zeroAll(m_db);
+    if (!zeroAll.exec(QStringLiteral("UPDATE shapes SET type_count = 0;"))) {
+        if (errorOut) *errorOut = zeroAll.lastError().text();
+        return false;
+    }
+
     QSqlQuery countQuery(m_db);
     if (!countQuery.exec(QStringLiteral("SELECT shape_type, COUNT(*) FROM shapes GROUP BY shape_type;"))) {
         if (errorOut) *errorOut = countQuery.lastError().text();
@@ -300,9 +398,6 @@ bool DatabaseManager::refreshConnectedIdsColumn(QString *errorOut) {
         adj[b].append(a);
     }
 
-    QSqlQuery upd(m_db);
-    upd.prepare(QStringLiteral("UPDATE shapes SET connected_ids = :list WHERE id = :id;"));
-
     for (int id : allIds) {
         QVector<int> neighbors = adj.value(id);
         std::sort(neighbors.begin(), neighbors.end());
@@ -314,9 +409,12 @@ bool DatabaseManager::refreshConnectedIdsColumn(QString *errorOut) {
             parts << QString::number(nId);
         }
 
-        upd.bindValue(QStringLiteral(":list"), parts.join(QStringLiteral(", ")));
-        upd.bindValue(QStringLiteral(":id"), id);
-        if (!upd.exec()) {
+        const QString joined = parts.join(QStringLiteral(", "));
+        const QString escaped = QString(joined).replace(QLatin1Char('\''), QLatin1String("''"));
+        QSqlQuery upd(m_db);
+        if (!upd.exec(QStringLiteral("UPDATE shapes SET connected_ids = '%1' WHERE id = %2;")
+                          .arg(escaped)
+                          .arg(id))) {
             if (errorOut) *errorOut = upd.lastError().text();
             return false;
         }

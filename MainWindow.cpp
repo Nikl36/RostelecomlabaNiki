@@ -1,3 +1,4 @@
+#include <QStatusBar>
 #include "MainWindow.h"
 #include "ShapeCountDelegate.h"
 
@@ -120,6 +121,7 @@ void MainWindow::setupUi() {
     m_tableView->setModel(m_db->model());
     m_tableView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_tableView->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_tableView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_tableView->setItemDelegateForColumn(3, new ShapeCountDelegate(this));
     splitter->addWidget(m_tableView);
 

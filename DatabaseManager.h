@@ -41,6 +41,7 @@ signals:
 
 private:
     bool createTables(QString *errorOut);
+    bool migrateConnectedIdsColumn(QString *errorOut);
     bool recalculateTypeCounts(QString *errorOut);
     bool refreshConnectedIdsColumn(QString *errorOut);
 
